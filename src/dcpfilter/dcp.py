@@ -1,24 +1,70 @@
 """PROFINET DCP frame filtering and station name policy.
 
-Requests pass four stages: header parsing, block validation, service policy,
-and transaction window bookkeeping.
+A frame is five canonical header fields -- frame id, service, type,
+transaction id and response delay -- followed by zero or more canonical
+blocks of the form ``option/suboption/payload``.
+
+``evaluate`` implements the fixed processing order mandated by work
+order #5127:
+
+1. **Type gate** -- only ``request`` frames enter the evaluation pipeline;
+   every other type is a ``reject`` event and never touches transaction
+   state.
+2. **Transaction window** -- the distance from the last *committed*
+   transaction id is measured on the modulo ``2**32`` ring.  Distance
+   zero is a duplicate replay; a distance greater than ``xid_window`` is
+   outside the acceptance window and rejected.
+3. **Service allow-list** and the policy response-delay ceiling.
+4. **Per-service block count/shape** and the station-name grammar plus
+   the configured policy prefix.
+5. **Commit** the transaction id -- this happens only after every gate
+   above has passed.
+
+Rejected and duplicate frames never advance ``State.last_xid``, so
+replaying the same stream always yields the same report.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 SERVICES = ("identify", "set", "identify_all", "reset")
 TYPES = ("request", "response")
+
+#: Frame identifiers accepted in canonical uppercase form.
+FRAME_IDS = frozenset(("0xFEFE", "0xFEFF"))
+
+#: Known option/suboption pairings (each component is two uppercase hex).
 ALLOWED_PAIRS = frozenset(
     {(0x01, 0x02), (0x02, 0x05), (0x03, 0x0C), (0xFF, 0xFF)}
 )
-FRAME_ID = re.compile(r"0x(?:[Ff][Ee][Ff][Ee])\Z")
-XID = re.compile(r"0x[0-9A-F]{1,8}\Z")
-PAYLOAD = re.compile(r"[0-9a-fA-F]*\Z")
-DECIMAL = re.compile(r"(0|[1-9][0-9]*)\Z")
-PAIR = re.compile(r"[0-9A-F]{2}\Z")
+
+#: Transaction ids are 32-bit; window distances wrap modulo 2**32.
+XID_MODULUS = 1 << 32
+
+#: Header-level hard ceiling for the response delay.
+MAX_DELAY = 0xFFFF
+
+#: Maximum payload size of one block, in bytes.
+MAX_PAYLOAD_BYTES = 32
+
+#: Station name grammar: lowercase letter first, then lowercase letters,
+#: digits or dashes, total length at most 16.
+NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,15}\Z")
+
+#: ``0x`` followed by exactly eight *uppercase* hex digits.
+XID_RE = re.compile(r"0x[0-9A-F]{8}\Z")
+
+#: Exactly two uppercase hex digits.
+PAIR_RE = re.compile(r"[0-9A-F]{2}\Z")
+
+#: Lowercase hexadecimal payload (empty payload is allowed syntactically).
+PAYLOAD_RE = re.compile(r"[0-9a-f]*\Z")
+
+#: Canonical decimal: ``0`` or a non-zero digit followed by digits, no
+#: leading zeros and no sign.
+DECIMAL_RE = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 
 
 class DcpError(ValueError):
@@ -65,7 +111,7 @@ class State:
 @dataclass(frozen=True)
 class Policy:
     services: tuple
-    delay_max: int = 0xFFFF
+    delay_max: int = MAX_DELAY
     xid_window: int = 16
     name_prefix: str = ""
 
@@ -80,43 +126,76 @@ class Report:
 
 
 def parse_frame(text):
-    """Parse one DCP frame with its header and block list."""
+    """Parse one DCP frame with its header and block list.
+
+    Every canonical-form violation raises :class:`DcpError`: a frame id
+    that is not exactly ``0xFEFE``/``0xFEFF`` in uppercase, an unknown
+    service or type, a transaction id that is not ``0x`` plus eight
+    uppercase hex digits, a non-canonical or out-of-range delay, a
+    malformed or unknown option/suboption pair, non-lowercase or
+    over-long payload hex, or blocks that are not sorted by
+    ``(option, suboption)`` ascending and unique.
+    """
     if not isinstance(text, str):
         raise DcpError("frame must be text")
     parts = text.split()
     if len(parts) < 5:
         raise DcpError("a frame carries a header and optional blocks")
     frame_id, service, service_type, xid_text, delay_text = parts[:5]
-    if not FRAME_ID.match(frame_id):
-        raise DcpError("frame id must be 0xFEFE or 0xFEFF in uppercase")
+
+    if frame_id not in FRAME_IDS:
+        raise DcpError("frame id must be exactly 0xFEFE or 0xFEFF in uppercase")
     if service not in SERVICES:
         raise DcpError("unknown service: %s" % service)
     if service_type not in TYPES:
         raise DcpError("service type must be request or response")
-    if not XID.match(xid_text):
-        raise DcpError("transaction id must be 0x and eight uppercase hex digits")
-    if not DECIMAL.match(delay_text):
-        raise DcpError("response delay must be a canonical decimal")
+    if XID_RE.match(xid_text) is None:
+        raise DcpError(
+            "transaction id must be 0x followed by eight uppercase hex digits"
+        )
+    if DECIMAL_RE.match(delay_text) is None:
+        raise DcpError("response delay must be a canonical decimal without leading zeros")
     delay = int(delay_text)
-    if delay > 0xFFFF:
-        raise DcpError("response delay is out of range")
+    if delay > MAX_DELAY:
+        raise DcpError("response delay must not exceed 65535")
+
     blocks = []
+    pairs = []
     for token in parts[5:]:
         pieces = token.split("/")
         if len(pieces) != 3:
-            raise DcpError("a block is option/suboption/payload")
-        option_text, sub_text, payload = pieces
-        if not PAIR.match(option_text) or not PAIR.match(sub_text):
-            raise DcpError("option and suboption are two uppercase hex digits")
-        pair = (int(option_text, 16), int(sub_text, 16))
-        if not PAYLOAD.match(payload):
-            raise DcpError("block payload must be lowercase hex")
-        if len(payload) % 2:
+            raise DcpError("a block must be written option/suboption/payload")
+        option_text, suboption_text, payload_text = pieces
+
+        if PAIR_RE.match(option_text) is None or PAIR_RE.match(suboption_text) is None:
+            raise DcpError(
+                "option and suboption must each be two uppercase hex digits"
+            )
+        pair = (int(option_text, 16), int(suboption_text, 16))
+        if pair not in ALLOWED_PAIRS:
+            raise DcpError("option/suboption pair is not a known DCP pairing")
+
+        if PAYLOAD_RE.match(payload_text) is None:
+            raise DcpError("block payload must be lowercase hexadecimal")
+        if len(payload_text) % 2:
             raise DcpError("block payload must hold whole bytes")
-        data = bytes.fromhex(payload)
-        if len(data) > 32:
-            raise DcpError("block payload is too long")
+        data = bytes.fromhex(payload_text)
+        if len(data) > MAX_PAYLOAD_BYTES:
+            raise DcpError("block payload must be at most 32 bytes")
+
         blocks.append(Block(option=pair[0], suboption=pair[1], data=data))
+        pairs.append(pair)
+
+    # Blocks must be ordered by (option, suboption) ascending and must not
+    # repeat a pair.  These are framing/canonicality rules, so violations
+    # are decode errors rather than policy rejections.
+    if pairs != sorted(pairs):
+        raise DcpError(
+            "blocks must be ordered by option then suboption in ascending order"
+        )
+    if len(set(pairs)) != len(pairs):
+        raise DcpError("blocks must not repeat an option/suboption pair")
+
     return Frame(
         frame_id=frame_id,
         service=service,
@@ -128,7 +207,12 @@ def parse_frame(text):
 
 
 def parse_policy(text):
-    """Parse the DCP filter policy."""
+    """Parse the DCP filter policy document.
+
+    The document is line oriented with keywords ``allow_service``,
+    ``delay_max``, ``xid_window`` and ``name_prefix``.  Malformed
+    documents raise :class:`PolicyError`.
+    """
     if not isinstance(text, str):
         raise PolicyError("policy must be text")
     services = None
@@ -162,17 +246,20 @@ def parse_policy(text):
         if keyword == "name_prefix":
             if prefix is not None:
                 raise PolicyError("duplicate name_prefix line")
-            if not re.fullmatch(r"[a-z][a-z0-9-]{0,15}", values[0]):
-                raise PolicyError("name prefix must be lowercase letters, digits or dashes")
+            if NAME_RE.match(values[0]) is None:
+                raise PolicyError(
+                    "name prefix must start with a lowercase letter and contain "
+                    "only lowercase letters, digits or dashes"
+                )
             prefix = values[0]
             continue
-        if not DECIMAL.match(values[0]):
+        if DECIMAL_RE.match(values[0]) is None:
             raise PolicyError("%s must be a canonical decimal" % keyword)
         number = int(values[0])
         if keyword == "delay_max":
             if delay_max is not None:
                 raise PolicyError("duplicate delay_max line")
-            if not 0 <= number <= 0xFFFF:
+            if not 0 <= number <= MAX_DELAY:
                 raise PolicyError("delay_max is out of range")
             delay_max = number
         else:
@@ -185,7 +272,7 @@ def parse_policy(text):
         raise PolicyError("policy needs an allow_service line")
     return Policy(
         services=services,
-        delay_max=0xFFFF if delay_max is None else delay_max,
+        delay_max=MAX_DELAY if delay_max is None else delay_max,
         xid_window=16 if window is None else window,
         name_prefix="" if prefix is None else prefix,
     )
@@ -197,88 +284,146 @@ def new_state():
 
 
 def _classify_xid(state, frame, policy):
+    """Classify the frame's transaction id against the last committed one.
+
+    Distance is measured on the mod-``2**32`` ring so that ids wrapping
+    from ``0xFFFFFFFF`` to ``0x00000000`` remain inside the window.  A
+    zero distance is a replay of the committed transaction; a distance
+    greater than the configured window is outside acceptance.
+    """
     if state.last_xid is None:
         return "fresh"
-    delta = frame.xid - state.last_xid
+    delta = (frame.xid - state.last_xid) % XID_MODULUS
     if delta == 0:
         return "duplicate"
-    if delta < 0:
-        return "outside"
     if delta > policy.xid_window:
         return "outside"
     return "fresh"
 
 
 def _name_ok(data, policy):
+    """Validate a station name against the name grammar and policy prefix."""
     try:
         name = data.decode("ascii")
     except UnicodeDecodeError:
         return False
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,15}", name):
+    if NAME_RE.match(name) is None:
         return False
-    return True
+    return name.startswith(policy.name_prefix)
 
 
 def _check_blocks(frame, policy):
+    """Check per-service block count and shape.
+
+    Returns ``None`` when the blocks are acceptable, otherwise a
+    human-readable rejection reason.  Canonical pair membership and
+    ordering have already been enforced by :func:`parse_frame`; this
+    stage applies the service-specific shape rules and the station-name
+    policy.
+    """
     blocks = frame.blocks
     if frame.service == "identify":
         if len(blocks) != 1:
             return "identify takes exactly one block"
-        if (blocks[0].option, blocks[0].suboption) not in ((0x02, 0x05), (0xFF, 0xFF)):
-            return "identify takes a name or all selector block"
+        if (blocks[0].option, blocks[0].suboption) not in (
+            (0x02, 0x05),
+            (0xFF, 0xFF),
+        ):
+            return "identify takes a station name or an all-selector block"
     elif frame.service == "identify_all":
         if blocks:
             return "identify_all takes no block"
     elif frame.service == "set":
         if not 1 <= len(blocks) <= 2:
             return "set takes one or two blocks"
-        if not any((block.option, block.suboption) == (0x02, 0x05) for block in blocks):
-            return "set needs a name block"
-    else:
-        if len(blocks) != 1 or (blocks[0].option, blocks[0].suboption) != (0xFF, 0xFF):
-            return "reset takes one all selector block"
+        if not any(
+            (block.option, block.suboption) == (0x02, 0x05) for block in blocks
+        ):
+            return "set needs a station name block"
+    else:  # reset
+        if len(blocks) != 1 or (blocks[0].option, blocks[0].suboption) != (
+            0xFF,
+            0xFF,
+        ):
+            return "reset takes exactly one all-selector block"
+
     for block in blocks:
         if (block.option, block.suboption) == (0x02, 0x05):
             if not _name_ok(block.data, policy):
-                return "name of station is outside the policy"
+                return "station name does not match the required grammar or policy prefix"
     return None
 
 
 def _reject(state, frame, reason):
+    """Record a rejection without advancing the committed transaction id."""
     state.rejected += 1
-    state.last_xid = frame.xid
     return Event(action="reject", service=frame.service, xid=frame.xid, reason=reason)
 
 
 def evaluate(state, frame, policy):
-    """Evaluate one parsed frame against policy and transaction state."""
+    """Evaluate one parsed frame against policy and transaction state.
+
+    The stage order is fixed: type gate -> modulo-2**32 transaction
+    window -> service allow-list -> delay ceiling -> per-service block
+    shape and station-name policy -> commit the transaction id.  Any
+    rejection or duplicate leaves ``state.last_xid`` untouched.
+    """
     if not isinstance(state, State):
         raise DcpError("evaluate needs a transaction state")
     if not isinstance(policy, Policy):
         raise DcpError("evaluate needs a policy")
+
+    # Stage 1: only request frames are evaluated as requests.  A response
+    # is a rejection for the filter, not something to execute, and it
+    # must not participate in transaction bookkeeping.
+    if frame.service_type != "request":
+        return _reject(state, frame, "only request frames are evaluated as requests")
+
+    # Stage 2: transaction-id window on the modulo-2**32 ring.
     verdict = _classify_xid(state, frame, policy)
     if verdict == "duplicate":
         state.duplicate += 1
         return Event(
-            action="duplicate", service=frame.service, xid=frame.xid,
-            reason="transaction identifier was already used",
+            action="duplicate",
+            service=frame.service,
+            xid=frame.xid,
+            reason="transaction identifier was already committed",
         )
     if verdict == "outside":
         return _reject(state, frame, "transaction id is outside the acceptance window")
+
+    # Stage 3: service allow-list.
     if frame.service not in policy.services:
-        return _reject(state, frame, "service is not allowed")
-    if frame.delay > 0xFFFF:
-        return _reject(state, frame, "response delay exceeds the policy")
+        return _reject(state, frame, "service is not allowed by policy")
+
+    # Stage 4: policy response-delay ceiling (the parser already enforced
+    # the hard 65535 frame-level maximum).
+    if frame.delay > policy.delay_max:
+        return _reject(
+            state,
+            frame,
+            "response delay %d exceeds the policy limit %d"
+            % (frame.delay, policy.delay_max),
+        )
+
+    # Stage 5: per-service block count/shape and station-name policy.
     problem = _check_blocks(frame, policy)
     if problem is not None:
         return _reject(state, frame, problem)
+
+    # Stage 6: every gate passed -- commit the transaction id.
     state.last_xid = frame.xid
     state.accepted += 1
     return Event(action="accept", service=frame.service, xid=frame.xid)
 
 
 def run_requests(lines, policy):
-    """Parse and evaluate a whole request stream."""
+    """Parse and evaluate a whole request stream against fresh state.
+
+    A ``Policy`` object or a policy document string is accepted.  State
+    starts empty on every call, so replaying the same ``lines`` produces
+    an equal :class:`Report`.
+    """
     policy_doc = policy if isinstance(policy, Policy) else parse_policy(policy)
     state = new_state()
     events = []
@@ -297,7 +442,10 @@ def encode_reply(report):
     """Render the transaction summary as one stable line."""
     last = 0 if report.last_xid is None else report.last_xid
     return "accepted=%d rejected=%d duplicate=%d last=0x%08x" % (
-        report.accepted, report.rejected, report.duplicate, last
+        report.accepted,
+        report.rejected,
+        report.duplicate,
+        last,
     )
 
 
